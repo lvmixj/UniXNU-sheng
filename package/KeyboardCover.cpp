@@ -45,7 +45,7 @@ namespace {
     0x09, 0x31, 0x26, 0xef, 0x07, 0x46, 0x2b, 0x02, 0x81, 0x02, \
     0x65, 0x00, 0x55, 0x00, 0x45, 0x00, \
     0xc0,
-#if NATIVE_COVER_POINTER
+#if NATIVE_COVER_POINTER && defined(__APPLE__)
 #define COVER_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
 #define COVER_CONST
@@ -115,6 +115,13 @@ class ShengKeyboardCover : public IOHIDDevice {
     struct wn8030_pointer pointer = {};
     uint32_t timingAt = 0;
     bool timingSent = false;
+    bool kbHeld = false;
+
+    void submitCopy(const uint8_t *bytes, uint32_t length) {
+        uint8_t copy[kLongestReport];
+        memcpy(copy, bytes, length);
+        gate->runAction(&ShengKeyboardCover::submitAction, copy, reinterpret_cast<void *>(uintptr_t(length)));
+    }
 
     // ShengTouchpadTiming, for `ioreg -r -c ShengKeyboardCover`: 32-bit little-endian words, layout 1, the touchpad reports, the
     // pointer reports sent, the touches the pause rule restarted, the gap buckets (Wn8030.h wn8030_gap_bucket), then the controller's
@@ -154,16 +161,42 @@ public:
     void submit(const uint8_t *bytes, uint32_t length) {
         if (!gate || !bytes || !length || length > kLongestReport) return;
 #if NATIVE_COVER_POINTER
+        if (bytes[0] == kKeyboardId && length >= WN8030_KEYBOARD_REPORT) {
+            uint8_t active = bytes[1];
+            for (unsigned i = 3; i < WN8030_KEYBOARD_REPORT; ++i) active |= bytes[i];
+            kbHeld = active != 0;
+        }
         // Called from the probe's thread only, which owns the pointer state.
-        uint8_t moved[WN8030_POINTER_REPORT];
         if (bytes[0] == kTouchpadId) {
             if (length != WN8030_TOUCHPAD_REPORT) return;
+            uint8_t moved[WN8030_POINTER_REPORT];
             uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             const uint32_t now = static_cast<uint32_t>(ns / 1000000);
-            length = wn8030_pointer_report_at(&pointer, bytes, now, moved);
+            const uint32_t outLen = wn8030_pointer_report_at(&pointer, bytes, now, moved);
             publishTiming(now);
-            if (!length) return;
-            bytes = moved;
+            const uint8_t tap = pointer.tap_button;
+            const uint8_t gesture = pointer.gesture;
+            if (outLen) submitCopy(moved, outLen);
+            if (tap) {
+                const uint8_t down[WN8030_POINTER_REPORT] = {WN8030_POINTER_ID, tap, 0, 0, 0, 0, 0, 0};
+                const uint8_t up[WN8030_POINTER_REPORT] = {WN8030_POINTER_ID, 0, 0, 0, 0, 0, 0, 0};
+                submitCopy(down, sizeof down);
+                submitCopy(up, sizeof up);
+            }
+            if (gesture && !kbHeld) {
+                uint8_t key = 0;
+                if (gesture == Wn8030GestureUp) key = 0x52;          // Ctrl+Up: Mission Control
+                else if (gesture == Wn8030GestureDown) key = 0x51;   // Ctrl+Down: App Expose
+                else if (gesture == Wn8030GestureLeft) key = 0x4f;   // Ctrl+Right: next Space (natural swipe)
+                else if (gesture == Wn8030GestureRight) key = 0x50;  // Ctrl+Left: previous Space (natural swipe)
+                if (key) {
+                    const uint8_t press[WN8030_KEYBOARD_REPORT] = {kKeyboardId, 0x01, 0, key, 0, 0, 0, 0, 0};
+                    const uint8_t release[WN8030_KEYBOARD_REPORT] = {kKeyboardId, 0, 0, 0, 0, 0, 0, 0, 0};
+                    submitCopy(press, sizeof press);
+                    submitCopy(release, sizeof release);
+                }
+            }
+            return;
         }
 #endif
         uint8_t copy[kLongestReport];

@@ -154,6 +154,17 @@ extern struct wn8030_census native_keyboard_census;
  * or 0 when nothing changed. */
 #define WN8030_POINTER_ID 0x1au
 #define WN8030_POINTER_REPORT 8u
+/* Tap-to-click (1-finger left, 2-finger right) and three-finger swipe thresholds (~32.6 counts/mm). */
+#define WN8030_TAP_MAX_MS 220u
+#define WN8030_TAP_MAX_MOVE 65
+#define WN8030_SWIPE_THRESHOLD 220
+enum {
+    Wn8030GestureNone = 0,
+    Wn8030GestureUp,
+    Wn8030GestureDown,
+    Wn8030GestureLeft,
+    Wn8030GestureRight
+};
 /* The bucket of a gap between two touchpad reports (wn8030_gap_bucket): under 10, 20, 30, 45, 60, 100, 250 ms, then the rest. */
 #define WN8030_GAP_BUCKETS 8u
 struct wn8030_pointer {
@@ -164,6 +175,13 @@ struct wn8030_pointer {
     int32_t move_x, move_y;  /* motion not yet sent, in controller counts */
     int32_t scroll_x, scroll_y;
     uint32_t at_ms;          /* when the report before arrived (wn8030_pointer_report_at) */
+    uint8_t tap_peak;        /* max simultaneous fingers in current tap candidate (0: inactive) */
+    uint8_t tap_button;      /* synthetic click button emitted by this report (0: none, 1: left, 2: right) */
+    uint32_t tap_start_ms;   /* when the tap candidate began */
+    int32_t tap_travel;      /* accumulated Manhattan travel during tap candidate */
+    int32_t swipe_x, swipe_y;/* accumulated three-finger swipe displacement */
+    uint8_t swipe_fired;     /* 1: current three-finger touch already triggered a gesture */
+    uint8_t gesture;         /* Wn8030Gesture* emitted by this report */
     /* The timing record (wn8030_pointer_report_at): touchpad reports, pointer reports sent, touches the pause rule restarted, and
      * the gaps before reports that follow one with a finger down, by wn8030_gap_bucket. */
     uint32_t reports, sent, restarts;

@@ -107,6 +107,39 @@ int main() {
     CHECK(words[4 + WN8030_GAP_BUCKETS + 6] == 1234);
     CHECK(touch(2213, 2516) == 6);
     CHECK(record()[1] == 5);         // within the second: the record is not sent again
+    // Release physical keyboard before testing synthetic tap-to-click and 3-finger gesture shortcuts.
+    const uint8_t keyUp[9] = {5, 0, 0, 0, 0, 0, 0, 0, 0};
+    cover->submit(keyUp, sizeof keyUp);
+    auto sendPad = [&](uint64_t ms, const uint8_t pad[WN8030_TOUCHPAD_REPORT]) {
+        hostClockNs = ms * 1000000;
+        cover->submit(pad, WN8030_TOUCHPAD_REPORT);
+    };
+    uint8_t emptyPad[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID};
+    sendPad(3000, emptyPad);   // lift previous finger (duration > 220 ms: no tap)
+    // 1-finger tap emits pointer down (button 1) then up (button 0).
+    uint8_t tapPad[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID, 0, 7, 9, 0xe8, 0x03, 0xe8, 0x03};
+    tapPad[WN8030_TOUCHPAD_REPORT - 1] = 1;
+    const size_t beforeTap = reports.size();
+    sendPad(4000, tapPad);
+    sendPad(4050, emptyPad);
+    CHECK(reports.size() == beforeTap + 2);
+    CHECK(reports[beforeTap][0] == WN8030_POINTER_ID && reports[beforeTap][1] == 1);
+    CHECK(reports[beforeTap + 1][0] == WN8030_POINTER_ID && reports[beforeTap + 1][1] == 0);
+    // 3-finger swipe up emits Ctrl+Up (0x01, 0x52) then keyboard release.
+    uint8_t swipeStart[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID, 0,
+        7, 1, 0xe8, 0x03, 0xe8, 0x03,
+        7, 2, 0x14, 0x05, 0xe8, 0x03,
+        7, 3, 0x40, 0x06, 0xe8, 0x03, 3};
+    uint8_t swipeUp[WN8030_TOUCHPAD_REPORT] = {WN8030_TOUCHPAD_ID, 0,
+        7, 1, 0xe8, 0x03, 0xe2, 0x04,
+        7, 2, 0x14, 0x05, 0xe2, 0x04,
+        7, 3, 0x40, 0x06, 0xe2, 0x04, 3};
+    const size_t beforeSwipe = reports.size();
+    sendPad(5000, swipeStart);
+    sendPad(5020, swipeUp);
+    CHECK(reports.size() == beforeSwipe + 2);
+    CHECK(reports[beforeSwipe][0] == 5 && reports[beforeSwipe][1] == 0x01 && reports[beforeSwipe][3] == 0x52);
+    CHECK(reports[beforeSwipe + 1][0] == 5 && reports[beforeSwipe + 1][1] == 0 && reports[beforeSwipe + 1][3] == 0);
     const size_t stamped = reports.size();
 #else
     const size_t stamped = 3001;

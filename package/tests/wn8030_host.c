@@ -342,6 +342,65 @@ int main(int argc, char **argv)
         CHECK(st.reports == 6 && st.sent == 2 && st.restarts == 1);
         CHECK(st.gaps[0] == 1 && st.gaps[1] == 1 && st.gaps[4] == 1 && st.gaps[6] == 1);
         CHECK(st.gaps[2] == 0 && st.gaps[3] == 0 && st.gaps[5] == 0 && st.gaps[7] == 0);
+
+        /* Tap-to-click: 1-finger tap emits left (1), 2-finger tap emits right (2), movement/timeout/physical click cancel it. */
+        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+        FINGER(0, 1, 1, 1000, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 1000, o) == 0 && st.tap_button == 0);
+        FINGER(0, 1, 1, 1010, 1005);                                         /* small wobble (15 <= 65) */
+        CHECK(wn8030_pointer_report_at(&st, r, 1040, o) == WN8030_POINTER_REPORT && st.tap_button == 0);
+        FINGER(0, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 1090, o) == 0 && st.tap_button == 1);   /* 90 ms <= 220 ms: left tap */
+        /* 2-finger tap (even when second finger lands slightly after first). */
+        FINGER(0, 1, 2, 1000, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 2000, o) == 0 && st.tap_button == 0);
+        FINGER(1, 1, 3, 1400, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 2013, o) == 0 && st.tap_button == 0);
+        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 2060, o) == 0 && st.tap_button == 2);   /* right tap */
+        /* Too much movement cancels tap. */
+        FINGER(0, 1, 4, 1000, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 3000, o) == 0);
+        FINGER(0, 1, 4, 1070, 1000);                                         /* 70 > WN8030_TAP_MAX_MOVE */
+        CHECK(wn8030_pointer_report_at(&st, r, 3020, o) == WN8030_POINTER_REPORT);
+        FINGER(0, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 3040, o) == 0 && st.tap_button == 0);
+        /* Too long duration cancels tap. */
+        FINGER(0, 1, 5, 1000, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 4000, o) == 0);
+        for (uint32_t t = 4050; t <= 4250; t += 50)
+            CHECK(wn8030_pointer_report_at(&st, r, t, o) == 0);
+        FINGER(0, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 4260, o) == 0 && st.tap_button == 0);
+
+        /* Three-finger swipe: up/down/left/right fire once per gesture, without scrolling or tapping. */
+        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1300, 1000); FINGER(2, 1, 3, 1600, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 1000, o) == 0 && st.gesture == Wn8030GestureNone);
+        FINGER(0, 1, 1, 1000, 1250); FINGER(1, 1, 2, 1300, 1250); FINGER(2, 1, 3, 1600, 1250);
+        CHECK(wn8030_pointer_report_at(&st, r, 1020, o) == 0 && st.gesture == Wn8030GestureUp && !st.scroll_y);
+        FINGER(0, 1, 1, 1000, 1550); FINGER(1, 1, 2, 1300, 1550); FINGER(2, 1, 3, 1600, 1550);
+        CHECK(wn8030_pointer_report_at(&st, r, 1040, o) == 0 && st.gesture == Wn8030GestureNone); /* fires once */
+        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0); FINGER(2, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 1060, o) == 0 && st.tap_button == 0);
+        /* Swipe left. */
+        FINGER(0, 1, 4, 1500, 1000); FINGER(1, 1, 5, 1800, 1000); FINGER(2, 1, 6, 2100, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 2000, o) == 0);
+        FINGER(0, 1, 4, 1250, 1000); FINGER(1, 1, 5, 1550, 1000); FINGER(2, 1, 6, 1850, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 2020, o) == 0 && st.gesture == Wn8030GestureLeft);
+        /* Swipe down & right. */
+        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0); FINGER(2, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 2040, o) == 0);
+        FINGER(0, 1, 7, 1000, 1500); FINGER(1, 1, 8, 1300, 1500); FINGER(2, 1, 9, 1600, 1500);
+        CHECK(wn8030_pointer_report_at(&st, r, 3000, o) == 0);
+        FINGER(0, 1, 7, 1000, 1250); FINGER(1, 1, 8, 1300, 1250); FINGER(2, 1, 9, 1600, 1250);
+        CHECK(wn8030_pointer_report_at(&st, r, 3020, o) == 0 && st.gesture == Wn8030GestureDown);
+        FINGER(0, 0, 0, 0, 0); FINGER(1, 0, 0, 0, 0); FINGER(2, 0, 0, 0, 0);
+        CHECK(wn8030_pointer_report_at(&st, r, 3040, o) == 0);
+        FINGER(0, 1, 10, 1000, 1000); FINGER(1, 1, 11, 1300, 1000); FINGER(2, 1, 12, 1600, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 4000, o) == 0);
+        FINGER(0, 1, 10, 1250, 1000); FINGER(1, 1, 11, 1550, 1000); FINGER(2, 1, 12, 1850, 1000);
+        CHECK(wn8030_pointer_report_at(&st, r, 4020, o) == 0 && st.gesture == Wn8030GestureRight);
 #undef FINGER
 #undef S16
     }

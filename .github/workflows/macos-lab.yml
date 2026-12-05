@@ -1,12 +1,14 @@
 name: sheng macOS lab
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       core_ref:
         description: UniXNU core branch or commit
         type: string
-        default: main
+        default: 5417e63ddd0d9edc6be28f9eec43ff3a84b9e3a2
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -24,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}
+  group: macos-lab-${{ github.ref }}-${{ github.event_name }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}
   cancel-in-progress: false
 
 jobs:
@@ -34,7 +36,7 @@ jobs:
     with:
       cache_key: ${{ inputs.kernel_cache_key }}
   images:
-    if: ${{ !inputs.export_build_inputs }}
+    if: ${{ !inputs.export_build_inputs && (github.event_name != 'push' || github.repository == 'lvmixj/UniXNU-sheng') }}
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -44,6 +46,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      BUILD_ROOT_STORAGE: ${{ inputs.root_storage && 'true' || 'false' }}
     steps:
       - name: Check out device sources
         uses: actions/checkout@v4
@@ -54,7 +57,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ inputs.core_ref }}
+          ref: ${{ inputs.core_ref || '5417e63ddd0d9edc6be28f9eec43ff3a84b9e3a2' }}
           path: UniXNU
           submodules: recursive
       - name: Check out firmware sources
@@ -127,6 +130,7 @@ jobs:
           import hashlib, os, subprocess
           from pathlib import Path
           version = subprocess.check_output(['xcodebuild', '-version']) + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          version += Path('UniXNU/patches/xnu-12377/native-4k-bootstrap-capacity.patch').read_bytes()
           key = 'sheng-macos27-kernel-v1-' + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
@@ -142,12 +146,36 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+      - name: Pin Ath12kWifi FreeBSD checkout
+        run: |
+          python3 - <<'PYTHON'
+          import json, subprocess
+          from pathlib import Path
+          root = Path('device/drivers/Ath12kWifi')
+          src = json.loads((root / 'tools/source-lock.json').read_text())['freebsd']
+          dst = root / 'deps/freebsd'
+          if not dst.exists():
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['git', 'init', str(dst)], check=True)
+              subprocess.run(['git', '-C', str(dst), 'remote', 'add', 'origin', src['url']], check=True)
+              subprocess.run(['git', '-C', str(dst), 'sparse-checkout', 'init', '--cone'], check=True)
+              subprocess.run(['git', '-C', str(dst), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', src['commit']], check=True)
+              subprocess.run(['git', '-C', str(dst), 'checkout', '--detach', src['commit']], check=True)
+          PYTHON
+      - name: Apply local ShengHidInput touchSend fix
+        run: |
+          if [ -f device/patches/sheng-hid-input-touch-send.patch ]; then
+            git -C device/drivers/ShengHidInput apply ../../patches/sheng-hid-input-touch-send.patch
+          fi
+          if [ -f device/patches/sheng-novatek-touch-noise-guard.patch ]; then
+            git -C device/drivers/ShengNovatekTouch apply ../../patches/sheng-novatek-touch-noise-guard.patch
+          fi
       - name: Prepare installation
         working-directory: UniXNU
         run: |
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          if [ '${{ inputs.root_storage }}' = true ]; then
+          if [ "$BUILD_ROOT_STORAGE" = true ]; then
             python3 ../device/scripts/prepare-macos-install.py
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
@@ -166,7 +194,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/prime-list.json
           retention-days: 1
       - name: Build root storage
-        if: inputs.root_storage
+        if: env.BUILD_ROOT_STORAGE == 'true'
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -182,12 +210,13 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
       - name: Stage device artifacts
-        env:
-          BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
         run: |
           mkdir artifacts
           target=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
           cp "$target/boot/boot.img" "$target/payload/payload.img" "$target/kernel/kernel.macho" "$target/package.manifest.json" artifacts/
+          cp uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd artifacts/
+          MTOOLS_SKIP_CHECK=1 mcopy -i artifacts/payload.img '::/EFI/UniXNU/Payloads/kernel.macho.adt' artifacts/kernel.macho.adt
+          (cd artifacts && shasum -a 256 SILICIUM_UEFI.fd kernel.macho.adt kernel.macho payload.img boot.img > SHA256SUMS)
           cp "$target/runtime/data.dbr" artifacts/
           cp "$target/tree/build/prime-list.txt" "$target/tree/build/prime-list.json" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ]; then
@@ -236,3 +265,38 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+      - name: Package optional China ABL boot image
+        id: cn-boot
+        continue-on-error: true
+        shell: bash
+        env:
+          SHENG_CN_BOOT_DONOR_SHA256: 6d96d27af98c4c2aeb6c0ca7015bf3d5e9001745cfbc16aa4e9ac3982b9a39c0
+        run: |
+          trap 'echo "::warning::China ABL boot image skipped; the standard artifacts were already uploaded."' ERR
+          donor="$RUNNER_TEMP/sheng-cn-donor.img"
+          curl --fail --silent --show-error --location --retry 3 --max-time 180 --max-filesize 16777216 \
+            --proto '=https' --proto-redir '=https' --output "$donor.xz" \
+            https://github.com/CrossDarwin/macOS-ForSheng/releases/download/sheng-recovery-218fdcce-preview1/sheng-recovery-218FDCCE-boot.img.xz
+          echo "8fed0304acdfac65421f8523d6be727311ee5f6f8826ac20736735de0e533124  $donor.xz" | shasum -a 256 -c -
+          python3 - "$donor" <<'PYTHON'
+          import lzma, shutil, sys
+          from pathlib import Path
+          donor = Path(sys.argv[1])
+          with lzma.open(donor.with_suffix('.img.xz'), 'rb') as source, donor.open('wb') as output:
+              shutil.copyfileobj(source, output)
+          PYTHON
+          echo "$SHENG_CN_BOOT_DONOR_SHA256  $donor" | shasum -a 256 -c -
+          limit=$(python3 -c 'import tomllib; print(tomllib.load(open("device/board.toml", "rb"))["os_overrides"]["macos-27.3-26C5035r"]["bootimg"]["max_image_bytes"])')
+          mkdir artifacts-cn
+          python3 device/scripts/package-sheng-cn-boot.py artifacts/boot.img "$donor" \
+            artifacts/SILICIUM_UEFI.fd artifacts-cn/boot-cn12g.img --donor-sha256 "$SHENG_CN_BOOT_DONOR_SHA256" --max-bytes "$limit"
+          (cd artifacts-cn && shasum -a 256 boot-cn12g.img > SHA256SUMS)
+      - name: Upload optional China ABL boot image
+        if: steps.cn-boot.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-cn12g
+          path: artifacts-cn/
+          compression-level: 0
+          retention-days: 1

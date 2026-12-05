@@ -1,0 +1,83 @@
+diff --git a/NvtTouchCore.c b/NvtTouchCore.c
+index 70c44c6..47c66d6 100644
+--- a/NvtTouchCore.c
++++ b/NvtTouchCore.c
+@@ -187,7 +187,58 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, unsign
+     }
+     ++core->frames_by_type[frame_type==4];
+     int *delta=core->delta;
+-    for (int i=0;i<NVT_NODES;++i) delta[i]=delta_at(matrix,core->reference,i);
++    unsigned noise_blocks[4][6] = {{0}};
++    unsigned neg_blocks[4][6] = {{0}};
++    int total_noisy = 0;
++    for (int i=0;i<NVT_NODES;++i) {
++        delta[i]=delta_at(matrix,core->reference,i);
++        if (delta[i] >= NVT_NOISE_THRESHOLD || delta[i] <= -NVT_NOISE_THRESHOLD) {
++            int row = i / NVT_COLUMNS;
++            int column = i % NVT_COLUMNS;
++            ++noise_blocks[row / 10][column / 10];
++            ++total_noisy;
++            if (delta[i] <= -NVT_NOISE_THRESHOLD) ++neg_blocks[row / 10][column / 10];
++        }
++    }
++    int blocks = 0, rows = 0, columns = 0;
++    int neg_block_count = 0, neg_rows = 0, neg_columns = 0;
++    for (int row = 0; row < 4; ++row) {
++        for (int column = 0; column < 6; ++column) {
++            if (noise_blocks[row][column] >= 15) {
++                ++blocks;
++                rows |= 1 << row;
++                columns |= 1 << column;
++            }
++            if (neg_blocks[row][column] >= 7) {
++                ++neg_block_count;
++                neg_rows |= 1 << row;
++                neg_columns |= 1 << column;
++            }
++        }
++    }
++    int widespread = (neg_block_count >= 8 && neg_rows == 0xf && neg_columns == 0x3f) ||
++                     (blocks >= 18 && rows == 0xf && columns == 0x3f && total_noisy >= 600);
++    if (core->noise_isolated) {
++        if (widespread) core->noise_clean_frames = 0;
++        else ++core->noise_clean_frames;
++        if (core->noise_clean_frames < 4) return -1;
++        core->noise_isolated = 0;
++        core->noise_clean_frames = 0;
++        core->noise_frames = 0;
++        core->quiet_frames = 0;
++    } else if (widespread) {
++        if (++core->noise_frames < 2) return -1;
++        int had_contact = 0;
++        for (int slot = 0; slot < NVT_SLOTS; ++slot) {
++            if (core->slots[slot].active && core->slots[slot].age >= 2) had_contact = 1;
++        }
++        memset(core->slots, 0, sizeof(core->slots));
++        core->noise_isolated = 1;
++        core->noise_clean_frames = 0;
++        return had_contact ? 0 : -1;
++    } else {
++        core->noise_frames = 0;
++    }
+ 
+     // Steepest-ascent labelling: every node above the noise floor flows to the local maximum above it.
+     int *label=core->label;
+diff --git a/NvtTouchCore.h b/NvtTouchCore.h
+index e5354b3..1365982 100644
+--- a/NvtTouchCore.h
++++ b/NvtTouchCore.h
+@@ -100,11 +100,13 @@ struct nvt_touch_core {
+     // function prologue faulted on hardware when these were locals).
+     int delta[NVT_NODES];
+     int label[NVT_NODES];
++    unsigned noise_frames, noise_clean_frames;
++    int noise_isolated;
+ };
+ 
+ void nvt_touch_reset(struct nvt_touch_core *core);
+ // Feed one touch matrix (row-major, 40x60 int16). Returns the number of visible contacts written to out[0..max)
+-// (-1 while the startup baseline is still being collected). frame_type 2 = baseline frame.
++// (-1 while the startup baseline is collected or a widespread noise frame is suppressed). frame_type 2 = baseline frame.
+ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, unsigned frame_type,
+                       struct nvt_contact *out, int max);
+ // Edge compensation applied to a raw centroid coordinate.

@@ -267,6 +267,10 @@ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t to
 {
     /* A report this long after the one before is a new touch, whatever contact ids it carries (unsigned: the count may wrap). */
     const int paused = now_ms - state->at_ms > WN8030_POINTER_GAP_MS;
+    const uint8_t prev_fingers = state->fingers;
+    const uint8_t raw_buttons = touchpad[1] & 3u;
+    state->tap_button = 0;
+    state->gesture = Wn8030GestureNone;
     ++state->reports;
     if (state->fingers) ++state->gaps[wn8030_gap_bucket(now_ms - state->at_ms)];
     state->at_ms = now_ms;
@@ -289,12 +293,46 @@ unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t to
     for (uint32_t f = 0; same && f < fingers; ++f) same = ids[f] == state->ids[f];
     /* Fingers that came, went or changed places, or come back after a pause, start from where they are: no jump. */
     if (fingers && same && paused) ++state->restarts;
+    int32_t dx = 0, dy = 0;
     if (fingers && same && !paused) {
         /* In the report as it arrives here Y grows away from the user (seen on the tablet: with Y taken as growing downwards the
          * pointer went down when the finger went up), so the pointer's Y is its negative and moving up scrolls up. */
-        const int32_t dx = x - state->x, dy = state->y - y;
+        dx = x - state->x; dy = state->y - y;
         if (fingers == 1) {state->move_x += dx; state->move_y += dy;}
-        else {state->scroll_x += dx; state->scroll_y -= dy;}
+        else if (fingers == 2) {state->scroll_x += dx; state->scroll_y -= dy;}
+        else if (!state->swipe_fired && !raw_buttons) {
+            state->swipe_x += dx; state->swipe_y += dy;
+            const int32_t ax = state->swipe_x < 0 ? -state->swipe_x : state->swipe_x;
+            const int32_t ay = state->swipe_y < 0 ? -state->swipe_y : state->swipe_y;
+            if (ax >= WN8030_SWIPE_THRESHOLD || ay >= WN8030_SWIPE_THRESHOLD) {
+                if (ax >= ay) state->gesture = state->swipe_x > 0 ? Wn8030GestureRight : Wn8030GestureLeft;
+                else state->gesture = state->swipe_y < 0 ? Wn8030GestureUp : Wn8030GestureDown;
+                state->swipe_fired = 1;
+            }
+        }
+    }
+    if (fingers < 3 || paused || raw_buttons) {state->swipe_x = state->swipe_y = 0; state->swipe_fired = 0;}
+    if (raw_buttons || fingers >= 3) {
+        state->tap_peak = 0;
+    } else if (prev_fingers == 0 && fingers > 0) {
+        state->tap_peak = (uint8_t)fingers;
+        state->tap_start_ms = now_ms;
+        state->tap_travel = 0;
+    } else if (state->tap_peak) {
+        if (fingers == 0) {
+            if (!state->buttons && now_ms - state->tap_start_ms <= WN8030_TAP_MAX_MS && state->tap_travel <= WN8030_TAP_MAX_MOVE)
+                state->tap_button = state->tap_peak >= 2 ? 2u : 1u;
+            state->tap_peak = 0;
+        } else if (paused) {
+            state->tap_peak = 0;
+        } else {
+            if (fingers > state->tap_peak) state->tap_peak = (uint8_t)fingers;
+            if (same) {
+                state->tap_travel += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            }
+            if (state->tap_travel > WN8030_TAP_MAX_MOVE || now_ms - state->tap_start_ms > WN8030_TAP_MAX_MS)
+                state->tap_peak = 0;
+        }
     }
     if (fingers != state->fingers || paused) state->move_x = state->move_y = state->scroll_x = state->scroll_y = 0;
     state->fingers = (uint8_t)fingers; state->x = x; state->y = y;
